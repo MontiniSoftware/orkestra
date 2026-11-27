@@ -19,7 +19,12 @@ if Code.ensure_loaded?(Ecto.Multi) do
         intra-commit event nor double-applying any event;
       * an **unhandled event type** (what a `snapshot-*` / foreign event looks
         like to a projector) advances the checkpoint without dead-lettering and
-        without halting.
+        without halting;
+      * a **poison event** that exhausts its retries halts the projector with the
+        checkpoint at the last *committed* `$all` position (not an arithmetic
+        `position - 1`, which is not a valid EventStoreDB log position), so that
+        once un-halted a fresh projector resumes and re-delivers the failing
+        event instead of looping on a failed subscription.
 
     Requires the same backends as the rest of `test/integration/`:
 
@@ -203,6 +208,62 @@ if Code.ensure_loaded?(Ecto.Multi) do
       assert cp.halted == false
     end
 
+    test "a parked poison event halts at the last committed position and resumes after un-halt",
+         %{tag: tag, stream: stream} do
+      projector_name = unique_projector_name()
+      seed_checkpoint(projector_name)
+
+      # Phase 1 — a handler that fails on "Poison"; max_retries: 0 parks at once.
+      poison_config =
+        projector_name
+        |> config(tag, poison_handler(tag))
+        |> Map.put(:lifecycle_config, %{max_retries: 0, backoff_base_ms: 5, backoff_cap_ms: 50})
+
+      pid1 = start_supervised!({ProjectorGenServer, poison_config}, id: :poison)
+      Sandbox.allow(ProjectionRepo, self(), pid1)
+
+      {:ok, _} = EventStoreDB.append_events(stream, [evt("Created", tag)], -1)
+      assert :ok = wait_until(fn -> row_count(projector_name) == 1 end)
+      [%{position: good_position}] = rows(projector_name)
+
+      {:ok, _} = EventStoreDB.append_events(stream, [evt("Poison", tag)], 0)
+      assert :ok = wait_until(fn -> checkpoint(projector_name).halted end)
+
+      # The halted checkpoint is the good event's commit position — a real $all
+      # position, not the poison event's position minus one.
+      cp = checkpoint(projector_name)
+      assert cp.last_position == good_position
+      assert dead_letters(projector_name) == 1
+
+      stop_supervised(:poison)
+
+      # Phase 2 — the operator fixes the handler and un-halts the checkpoint row.
+      {1, _} =
+        ProjectionRepo.update_all(
+          from(c in Checkpoint, where: c.projector_name == ^projector_name),
+          set: [halted: false, halted_at: nil]
+        )
+
+      {result, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          pid2 = start_supervised!({ProjectorGenServer, config(projector_name, tag)}, id: :fixed)
+          Sandbox.allow(ProjectionRepo, self(), pid2)
+
+          # The formerly failing event is re-delivered and projected.
+          wait_until(fn -> row_count(projector_name) == 2 end)
+        end)
+
+      assert result == :ok
+      refute log =~ "relay went down"
+
+      [_, %{position: poison_position, payload: %{"type" => "Poison"}}] = rows(projector_name)
+      assert poison_position > good_position
+
+      cp_after = checkpoint(projector_name)
+      assert cp_after.halted == false
+      assert cp_after.last_position >= poison_position
+    end
+
     # ---------------------------------------------------------------------------
     # Helpers
     # ---------------------------------------------------------------------------
@@ -211,14 +272,14 @@ if Code.ensure_loaded?(Ecto.Multi) do
     # only writes rows for THIS run's tag and known types; everything else
     # (other tests' $all traffic, unknown types) returns an empty Multi so the
     # checkpoint advances without a read-model row and without dead-lettering.
-    defp config(projector_name, tag) do
+    defp config(projector_name, tag, handler \\ nil) do
       %{
         repo: ProjectionRepo,
         projector_name: projector_name,
         storage_adapter: PostgresAdapter,
         event_store: EventStoreDB,
         lifecycle_config: %{max_retries: 2, backoff_base_ms: 5, backoff_cap_ms: 50},
-        adapter_opts: [handler: handler(tag)]
+        adapter_opts: [handler: handler || handler(tag)]
       }
     end
 
@@ -228,7 +289,7 @@ if Code.ensure_loaded?(Ecto.Multi) do
     @known_type "Orkestra.Test.Fixtures.WorkspaceCreated"
 
     defp handler(tag) do
-      known_labels = ["Created", "Updated", "MultiA", "MultiB"]
+      known_labels = ["Created", "Updated", "MultiA", "MultiB", "Poison"]
 
       fn projector_name, event, position ->
         # `and` short-circuits: the type/tag gates run BEFORE any `event.data`
@@ -257,6 +318,20 @@ if Code.ensure_loaded?(Ecto.Multi) do
         else
           # Unhandled: advance the checkpoint (empty read-model Multi), no dead-letter.
           {:ok, Ecto.Multi.new()}
+        end
+      end
+    end
+
+    # Like handler/1, but THIS run's "Poison" event fails (the poison event).
+    defp poison_handler(tag) do
+      handler = handler(tag)
+
+      fn projector_name, event, position ->
+        if event.type == @known_type and event.metadata["test_tag"] == tag and
+             event.data.name == "Poison" do
+          {:error, :poison}
+        else
+          handler.(projector_name, event, position)
         end
       end
     end

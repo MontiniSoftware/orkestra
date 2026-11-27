@@ -938,11 +938,18 @@ defmodule Orkestra.Projector.GenServer do
       occurred_at: now
     }
 
-    # Set last_position to position - 1 so that on a future restart the
-    # failing event is NOT skipped: subscribe_from_position uses exclusive >
-    # semantics, so subscribing from (position - 1) delivers events at
-    # global_position > (position - 1), which includes the failing event (PROJ-03).
-    halt_position = event.global_position - 1
+    # Keep last_position at the last committed checkpoint (or -1 when there is
+    # none yet, as in :load_checkpoint) so that on a future restart the failing
+    # event is NOT skipped: subscribe_from_position uses exclusive > semantics,
+    # so resuming from the last committed position re-delivers the failing
+    # event (PROJ-03). Never derive it arithmetically (e.g. position - 1):
+    # EventStoreDB positions are $all commit positions, not contiguous
+    # integers, and an invalid position makes the subscription fail.
+    halt_position =
+      case repo.get_by(Checkpoint, projector_name: projector_name) do
+        %Checkpoint{last_position: last_position} -> last_position
+        nil -> -1
+      end
 
     halted_checkpoint = %Checkpoint{
       projector_name: projector_name,

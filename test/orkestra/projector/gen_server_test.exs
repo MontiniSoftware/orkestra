@@ -323,9 +323,10 @@ if Code.ensure_loaded?(Ecto.Multi) do
       # Rollback proof: no read-model row for position 0 (transaction rolled back)
       assert row_count(projector_name) == 0
 
-      # Checkpoint: halted=true; last_position is set to position - 1 (= -1 for position 0)
-      # so that on a future restart the failing event at position 0 is NOT skipped
-      # (exclusive > semantics: subscribe from -1 delivers position > -1, i.e. position 0+)
+      # Checkpoint: halted=true; last_position stays at the last committed position
+      # (-1: no prior checkpoint) so that on a future restart the failing event at
+      # position 0 is NOT skipped (exclusive > semantics: subscribe from -1 delivers
+      # position > -1, i.e. position 0+)
       checkpoint = get_checkpoint(projector_name)
       assert checkpoint.halted == true
       assert checkpoint.last_position == -1
@@ -334,6 +335,55 @@ if Code.ensure_loaded?(Ecto.Multi) do
       dead_letter = ProjectionRepo.get_by(DeadLetter, projector_name: projector_name, position: 0)
       assert dead_letter != nil
       assert dead_letter.error =~ "simulated_crash_between_writes"
+    end
+
+    # ---------------------------------------------------------------------------
+    # Test 4b (PROJ-03): Halt keeps the last committed checkpoint position
+    # ---------------------------------------------------------------------------
+
+    test "PROJ-03 — halt after a committed event keeps the last committed checkpoint position" do
+      projector_name = unique_projector_name()
+
+      # Pre-seed a committed checkpoint at position 1 (events 0 and 1 already projected)
+      ProjectionRepo.insert!(%Checkpoint{projector_name: projector_name, last_position: 1})
+
+      # Position 2 succeeds, position 3 is poison
+      handler = fn pname, event, position ->
+        if event.global_position == 3 do
+          {:error, :poison}
+        else
+          read_model_handler().(pname, event, position)
+        end
+      end
+
+      config =
+        test_config(projector_name, handler, %{
+          max_retries: 0,
+          backoff_base_ms: 5,
+          backoff_cap_ms: 50
+        })
+
+      Enum.each(0..3, &append_event("HaltEvent", &1))
+
+      pid = start_supervised!({ProjectorGenServer, config})
+      Ecto.Adapters.SQL.Sandbox.allow(ProjectionRepo, self(), pid)
+
+      assert :ok =
+               wait_until(fn ->
+                 cp = get_checkpoint(projector_name)
+                 cp != nil && cp.halted == true
+               end)
+
+      # Only position 2 was projected (0 and 1 are behind the seeded checkpoint)
+      assert row_count(projector_name) == 1
+
+      # The halted checkpoint is the last committed one (2), read from the
+      # checkpoint row — not derived from the failing event's position
+      checkpoint = get_checkpoint(projector_name)
+      assert checkpoint.halted == true
+      assert checkpoint.last_position == 2
+
+      assert ProjectionRepo.get_by(DeadLetter, projector_name: projector_name, position: 3)
     end
 
     # ---------------------------------------------------------------------------

@@ -444,11 +444,11 @@ if Code.ensure_loaded?(Snap.Cluster) do
       assert checkpoint != nil
       assert checkpoint.halted == true
 
-      # Checkpoint must NOT have advanced to position 1 (partial failure → no commit)
-      # The halted checkpoint has last_position = position - 1 (exclusive semantics for replay)
-      # For position 0 event (first to fail), halt_position = 0 - 1 = -1
-      assert checkpoint.last_position < 1,
-             "Expected checkpoint not to advance to 1 after partial failure, got: #{checkpoint.last_position}"
+      # Checkpoint must NOT have advanced (partial failure → no commit). The
+      # halted checkpoint keeps the last committed position — none yet, so -1 —
+      # so a resume (exclusive > semantics) replays the whole failed batch.
+      assert checkpoint.last_position == -1,
+             "Expected checkpoint to stay at -1 after partial failure, got: #{checkpoint.last_position}"
 
       # A dead_letter row must exist confirming failure was persisted (T-07-06)
       dead_letter =

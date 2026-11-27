@@ -101,6 +101,23 @@ defmodule Orkestra.Projector do
   defaults to the schema's `default_culture`; for a mono-culture schema it must
   be omitted.
 
+  ## After commit
+
+  A Postgres projector may override `after_commit/2`, called by the projector
+  GenServer right after the event's read-model transaction (with its
+  checkpoint) has committed — never before, never on a rolled-back or failed
+  attempt:
+
+      def after_commit(event, _changes) do
+        Phoenix.PubSub.broadcast(MyApp.PubSub, "orders:" <> event.data.order_id, {:order_changed, event.type})
+      end
+
+  `changes` holds the `:read_model_*` steps of the handler's Multi. It runs in
+  the projector process; an exception is logged and ignored (the read model is
+  already durable, the event is not retried). `Orkestra.Projector.apply_inline/3`
+  runs handler, transaction and `after_commit/2` synchronously, for tests that
+  project inline. Elasticsearch projectors do not call it.
+
   ## Options for `use Orkestra.Projector`
 
   - `:repo` (required) — the `Ecto.Repo` module for the projection checkpoint.
@@ -321,7 +338,47 @@ defmodule Orkestra.Projector do
 
       import Orkestra.Projector, only: [project: 2, project_es: 2]
 
+      @doc """
+      Called once the read-model transaction of an event has committed
+      (Postgres projectors), with the event and the `:read_model_*` changes of
+      its Multi. Override it to notify, e.g. broadcast on PubSub: subscribers
+      then always read the committed state. See `Orkestra.Projector`
+      § After commit.
+      """
+      @spec after_commit(map(), map()) :: any()
+      def after_commit(_event, _changes), do: :ok
+
+      defoverridable after_commit: 2
+
       @before_compile Orkestra.Projector
+    end
+  end
+
+  @doc """
+  Applies `event` through a Postgres projector synchronously, in the caller:
+  the projector's handler, one transaction on its repo (or `opts[:repo]`), then
+  its `after_commit/2`. No checkpoint is written.
+
+  Meant for tests and single-process setups that project inline instead of
+  running the subscribed GenServer (e.g. with `Orkestra.EventStore.InMemory`).
+  Returns `{:ok, changes}`, `:skip` when the projector does not handle the
+  event type, or `{:error, step, reason, changes}`.
+  """
+  @spec apply_inline(module(), map(), keyword()) ::
+          {:ok, map()} | :skip | {:error, term(), term(), map()}
+  def apply_inline(projector, event, opts \\ []) do
+    repo = Keyword.get(opts, :repo) || projector.__projection_config__().repo
+
+    case projector.__dispatch__(event.type, event, Keyword.get(opts, :position, 0)) do
+      {:ok, multi} ->
+        with {:ok, changes} <- repo.transaction(multi) do
+          name = projector.__projection_config__().projector_name
+          Orkestra.Projector.GenServer.run_after_commit(&projector.after_commit/2, event, changes, name)
+          {:ok, changes}
+        end
+
+      :skip ->
+        :skip
     end
   end
 
@@ -684,7 +741,10 @@ defmodule Orkestra.Projector do
               storage_adapter: Orkestra.Projection.Storage.Postgres,
               event_store: unquote(event_store),
               lifecycle_config: unquote(Macro.escape(lifecycle)),
-              adapter_opts: [handler: &__MODULE__.__handle__/3]
+              adapter_opts: [
+                handler: &__MODULE__.__handle__/3,
+                after_commit: &__MODULE__.after_commit/2
+              ]
             }
           end
 

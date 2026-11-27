@@ -427,6 +427,42 @@ defmodule Orkestra.Projector.GenServer do
     end
   end
 
+  @doc false
+  # Calls a projector's after_commit/2 once its read-model transaction has
+  # committed. A failure here is logged and swallowed: the read model and the
+  # checkpoint are already durable, so a notification problem must never send
+  # the event back through retry / dead-letter.
+  @spec run_after_commit((map(), map() -> any()) | nil, map(), map(), String.t()) :: :ok
+  def run_after_commit(nil, _event, _changes, _projector_name), do: :ok
+
+  def run_after_commit(fun, event, changes, projector_name) when is_function(fun, 2) do
+    fun.(event, read_model_changes(changes))
+    :ok
+  rescue
+    exception ->
+      Logger.warning("Projector after_commit raised (read model already committed)",
+        projector: projector_name,
+        position: Map.get(event, :global_position),
+        error: Exception.message(exception),
+        orkestra: :projector
+      )
+
+      :ok
+  end
+
+  # Only the projector's own `:read_model_*` steps (not the checkpoint).
+  defp read_model_changes(changes) when is_map(changes) do
+    Map.filter(changes, fn {step, _} -> read_model_step?(step) end)
+  end
+
+  defp read_model_changes(_), do: %{}
+
+  defp read_model_step?(step) when is_atom(step),
+    do: String.starts_with?(Atom.to_string(step), "read_model_")
+
+  defp read_model_step?({step, _}) when is_atom(step), do: read_model_step?(step)
+  defp read_model_step?(_), do: false
+
   # Core event-application entry (shared by normal delivery and retry).
   #
   # A raise during projection — e.g. an `Ecto.ConstraintError` from a unique
@@ -508,12 +544,16 @@ defmodule Orkestra.Projector.GenServer do
           combined = Ecto.Multi.append(read_model_multi, checkpoint_multi)
 
           case repo.transaction(combined) do
-            {:ok, _changes} ->
+            {:ok, changes} ->
               Logger.debug("Projector applied event",
                 projector: projector_name,
                 position: position,
                 orkestra: :projector
               )
+
+              # The read model is committed: now (and only now) the projector's
+              # after_commit/2 may tell the world, e.g. broadcast on PubSub.
+              run_after_commit(state.adapter_opts[:after_commit], event, changes, projector_name)
 
               # TEL-02: Emit lag metric after successful commit so operators can
               # monitor how far behind this projector is from the latest event.

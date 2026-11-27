@@ -427,8 +427,45 @@ defmodule Orkestra.Projector.GenServer do
     end
   end
 
-  # Core event-application logic (shared by normal delivery and retry)
+  # Core event-application entry (shared by normal delivery and retry).
+  #
+  # A raise during projection — e.g. an `Ecto.ConstraintError` from a unique
+  # index the changeset did not declare, a bug in the user event handler, or a
+  # failure inside the Elasticsearch `__handle_es__` dispatch / `Snap` call — is
+  # a POISON EVENT. It must NOT bubble up, kill the GenServer, and trip the host
+  # supervisor's restart intensity (which previously took the whole application
+  # down in a crash-resubscribe-crash loop with the checkpoint stuck at N-1 and
+  # the dead-letter table empty). We catch the exception here and route it
+  # through the SAME lifecycle as value-errors: classify -> retry with backoff
+  # -> park to dead-letter + halt while staying alive and idle.
+  #
+  # Only `rescue` (exceptions) is used. System exits (`:shutdown`, `:kill`,
+  # supervisor teardown, `Process.exit/2`) and `throw`s are deliberately NOT
+  # caught and keep propagating normally, so orderly shutdown is unaffected.
   defp apply_event(event, state) do
+    do_apply_event(event, state)
+  rescue
+    exception ->
+      stacktrace = __STACKTRACE__
+      formatted = Exception.format(:error, exception, stacktrace)
+
+      Logger.error(
+        "Projector event application raised — routing to retry/dead-letter lifecycle",
+        projector: state.projector_name,
+        position: event.global_position,
+        error: Exception.message(exception),
+        exception: inspect(exception.__struct__),
+        stacktrace: formatted,
+        orkestra: :projector
+      )
+
+      # Carry the formatted exception (message + stacktrace) as the reason so it
+      # lands verbatim in the dead-letter `error` column via describe_reason/1.
+      handle_failure(event, {:projection_raised, formatted}, state)
+  end
+
+  # Core event-application logic (shared by normal delivery and retry)
+  defp do_apply_event(event, state) do
     %{
       repo: repo,
       projector_name: projector_name,
@@ -856,7 +893,7 @@ defmodule Orkestra.Projector.GenServer do
       projector_name: projector_name,
       position: event.global_position,
       event_data: event,
-      error: inspect(reason),
+      error: describe_reason(reason),
       attempts: attempts,
       occurred_at: now
     }
@@ -895,7 +932,7 @@ defmodule Orkestra.Projector.GenServer do
           projector: projector_name,
           position: event.global_position,
           attempts: attempts,
-          reason: inspect(reason),
+          reason: describe_reason(reason),
           orkestra: :projector
         )
 
@@ -917,7 +954,7 @@ defmodule Orkestra.Projector.GenServer do
       %{
         projector_name: projector_name,
         position: event.global_position,
-        reason: inspect(reason)
+        reason: describe_reason(reason)
       }
     )
 
@@ -932,4 +969,12 @@ defmodule Orkestra.Projector.GenServer do
     # (plan prohibitions; no stop tuple).
     {:noreply, %{state | halted: true, attempts: 0}}
   end
+
+  # Renders a failure reason for logs, telemetry, and the dead-letter `error`
+  # column. A rescued exception is carried as `{:projection_raised, formatted}`
+  # where `formatted` already holds the exception message + stacktrace
+  # (`Exception.format/3`), so it is used verbatim; every other reason is
+  # inspected exactly as before (unchanged for value-errors).
+  defp describe_reason({:projection_raised, formatted}) when is_binary(formatted), do: formatted
+  defp describe_reason(reason), do: inspect(reason)
 end
